@@ -7,7 +7,7 @@ page the main program wrote is there, as text laid out by the same
 code the main program uses, as a grid that sorts by any column, and
 as rows that a search or a question can reach.
 
-Version 0.3.26. Andrew Hopkins, with Claude.
+Version 0.3.27. Andrew Hopkins, with Claude.
 
 ## What you need
 
@@ -23,7 +23,7 @@ the Reader (see Building below) needs neither.
 ## Running it
 
     python3 word_atlas_reader.py
-    python3 word_atlas_reader.py word_atlas_0.10.117_2026-10-27.wadb
+    python3 word_atlas_reader.py word_atlas_0.10.119_2026-12-30.wadb
 
 The Reader remembers the last file opened and opens it again on the
 next start. With no last file it opens the newest of its own datasets
@@ -102,8 +102,11 @@ main program gives. A click, Escape or ? again leaves help mode.
 The run box at the top names each run the file holds (a run is one
 pass of the main program: its version, build line and start time). The
 tree on the left lists the run's pages by kind: Book, Chapter, Section,
-Passage, Word, Kin, Testament, Compare. The filter box above the tree
-narrows the list by title.
+Passage, Word, Kin, Testament, Map, Compare. The Map pages (a dataset
+packed by Word Atlas 0.10.119 or later) are the word map of each Old
+Testament book at level 3 and up, as the dossier prints it: the
+intersections, runs and echoes of the Hebrew text counted by corrected
+families. The filter box above the tree narrows the list by title.
 
 The **Page** tab shows the chosen page as text, exactly as the main
 program's `reports/*.txt` file shows it, with a box to jump to any
@@ -182,7 +185,9 @@ larger set does not. The Root box keeps only the sets that hold one word:
 type covenant or H1285 for every set the word belongs to, strongest
 first. The grid lists words, size, kind, support (the ten-verse windows
 the set occurs in), places (the separate places), expected, lift,
-keyness (the sort order), span (chapters from the first place to the
+keyness (the sort order; worked on the counts divided by the windows'
+overlap, at least 10.8 over a testament and 3.84 in a book, from Word
+Atlas 0.10.119), span (chapters from the first place to the
 last), in order (the share of windows where the roots keep one order),
 inclusio (at both ends of the book) and folds; click a heading to sort,
 point at a row for its Strong's numbers. Choosing a set draws its strip
@@ -373,7 +378,7 @@ a tag of the form `dataset-<Word Atlas version>` (so the tag says which
 program made the pack), attach the `.wadb`, and Publish. With the `gh`
 tool:
 
-    gh release create dataset-0.10.117 datasets/word_atlas_0.10.117_2026-10-27.wadb --repo andyinva/word-atlas-reader --title "Dataset 0.10.117" --notes "Word Atlas 0.10.117, canon run 7"
+    gh release create dataset-0.10.119 datasets/word_atlas_0.10.119_2026-12-30.wadb --repo andyinva/word-atlas-reader --title "Dataset 0.10.119" --notes "Word Atlas 0.10.119, canon run 8"
 
 **Datasets published.** One line per release, so a reader can see what
 a newer dataset would gain. The Reader finds the newest by upload date,
@@ -387,6 +392,10 @@ whatever the tag or the file is called.
   canon run 7; Hebrew and Greek spellings beside every Strong's number,
   attested forms, constellations, the translations compared
   (disagreement and missing strips).
+- `dataset-0.10.119`: `word_atlas_0.10.119_2026-12-30.wadb`, 152.2 MB,
+  canon run 8 (2,230 pages); the word map pages of the 39 Old
+  Testament books (Map), and the constellations with keyness worked on
+  the windows' overlap (35,831 sets, was 56,371).
 
 A copy can follow another repository: `"update_repo": "owner/name"`
 in its `settings.json`.
@@ -486,6 +495,7 @@ be thought of as a small prepaid card, never as a secret.
 | `usb_install.py` | the installer, copied to a drive as `install.py` (the same file as the main program's) |
 | `reader_help.py` | help mode and the column explanations (copied from the main program's atlas_help.py) |
 | `atlas_report.py` | the page layout, shared with the main program |
+| `atlas_report_head.py` | the standard head of a saved report, which atlas_report.py brings in (shared with the main program) |
 | `atlas_results.py` | the results questions, shared with the main program |
 | `atlas_listed.py` | reads the listed-links footers back (shared with the main program) |
 | `test_reader.py` | the test script: `python3 test_reader.py` before every commit |
@@ -549,6 +559,18 @@ doing. (Linux only; on Windows, Task Manager's "Create dump file" is
 the nearest equivalent.)
 
 ## Versions
+
+0.3.27: the Map pages of a dataset packed by Word Atlas 0.10.119 have
+their place in the page tree, after Testament. The Constellations help
+gives keyness as Word Atlas 0.10.119 works it (on the counts divided by
+the windows' overlap; at least 10.8 over a testament and 3.84 in a
+book), and a testament's count line says "against itself", as its norm
+box does. A newer dataset (packed by Word Atlas, or on GitHub) is named
+on a label of its own at the right of the status bar, which stays until
+a dataset at least as new is opened, in place of a status message the
+next message covered. atlas_report.py (with atlas_report_head.py, which
+it now brings in), atlas_pages.py and atlas_usb.py from Word Atlas
+0.10.119. README: the 0.10.119 dataset.
 
 0.3.26: a quiet notice at start when GitHub holds a newer dataset than
 the Reader keeps ("A newer dataset is on GitHub: Tools > Check for a

@@ -21,7 +21,7 @@ changed.
         install.py              the installer both of those start
         usb_manifest.json       what the drive holds, file by file
         programs/word_atlas_reader/     the Reader's program files
-        programs/word_atlas/            Word Atlas's program files
+        programs/word_atlas/            Word Atlas's program files, with its documentation/ folder
         programs/bible_search_lite/     Bible Search Lite's program files and database/bibles.db
         data/reader/                    the dataset (.wadb) the Reader opens
         data/word_atlas/                the built databases chosen for the drive
@@ -115,6 +115,9 @@ ATLAS_NOT_PROGRAM = {"atlas.db", "atlas_source.db", "lxx.db", "bibles.db", "meta
 PROGRAM_ENDINGS = (".py", ".md", ".txt", ".tsv", ".spec")
 ATLAS_EXTRA_FILES = ("metadata_backup.sql", "cross_references.db", "LICENSE")
 READER_EXTRA_FILES = ("LICENSE",)
+# Word Atlas's folders whose files go along with the program files, at any
+# depth: the manuals and the database schemas live in documentation/
+ATLAS_PROGRAM_FOLDERS = ("documentation",)
 
 # The built databases Word Atlas can take along.  Each: the key used on
 # the command line and in the settings, the path under the Word Atlas
@@ -356,8 +359,17 @@ def reader_files(reader_dir, guest_key=False):
 
 
 def atlas_files(atlas_dir):
-    """Word Atlas's program files, with the metadata backup and the cross references."""
-    return program_files(atlas_dir, ATLAS_EXTRA_FILES, skip=ATLAS_NOT_PROGRAM)
+    """Word Atlas's program files, with the metadata backup and the cross references, and the
+    files of its program folders (documentation/), named with / between folders."""
+    names = program_files(atlas_dir, ATLAS_EXTRA_FILES, skip=ATLAS_NOT_PROGRAM)
+    for folder in ATLAS_PROGRAM_FOLDERS:
+        top = os.path.join(atlas_dir, folder)
+        for root, dirs, files in os.walk(top):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for name in sorted(files):
+                if name.endswith(PROGRAM_ENDINGS) and not name.startswith("."):
+                    names.append(os.path.relpath(os.path.join(root, name), atlas_dir).replace(os.sep, "/"))
+    return names
 
 
 def find_strongs_csv(atlas_dir):
@@ -878,7 +890,7 @@ def gather(options, atlas_dir=None, reader_dir=None, wheels=()):
     if options.get("atlas") and atlas_dir:
         groups.update(("atlas", "atlas_data"))
         for name in atlas_files(atlas_dir):
-            items.append(Item(os.path.join(atlas_dir, name), "programs/word_atlas/" + name, "atlas"))
+            items.append(Item(os.path.join(atlas_dir, *name.split("/")), "programs/word_atlas/" + name, "atlas"))
         wanted = set(options.get("atlas_data") or [])
         for d in atlas_data_choices(atlas_dir):
             if d["key"] in wanted and d["path"]:

@@ -54,8 +54,10 @@ COLUMNS = [
                  "over the testament."),
     ("lift", "support / expected: how many times more often the set gathers than chance (against the "
              "testament: how many times more often the book holds it than the testament does)."),
-    ("keyness", "Dunning's G2 of support against expected: how surprising the gathering is.  The sort order; "
-                "at least 10.8."),
+    ("keyness", "Dunning's G2 of support against expected: how surprising the gathering is.  The sort order.  "
+                "The windows overlap (each verse stands in up to ten), so the G2 is worked on the counts "
+                "divided by that overlap.  At least 10.8 over a testament (the 0.1% level) and 3.84 in a "
+                "book (the 5% level)."),
     ("span", "Chapters from the start of the set's first place to the end of its last."),
     ("in order", "The share of the set's windows in which its roots come in one same order within twelve "
                  "content words."),
@@ -369,7 +371,9 @@ class ConstellationTab(QWidget):
     def filter_line(self):
         """The filter in words, for the count line and the head of a saved file."""
         scope, norm, kind, size, closed, root = self.filters()
-        parts = [scope, NORM_NAMES.get(norm, norm or ""), kind and f"{kind}s" or "every kind",
+        # A testament's sets are against itself: the norm box says so, and so does the line
+        norm_name = "against itself" if scope in ("Old", "New") else NORM_NAMES.get(norm, norm or "")
+        parts = [scope, norm_name, kind and f"{kind}s" or "every kind",
                  f"size {size}" if size else "every size", "closed sets only" if closed else "every set"]
         if root:
             parts.append(f"holding '{root}'")

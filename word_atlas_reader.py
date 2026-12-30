@@ -58,8 +58,8 @@ from reader_heat import HeatTab
 from reader_themes import ThemeTab
 from reader_constellations import ConstellationTab
 
-VERSION = "0.3.26"
-KINDS = ["Book", "Chapter", "Section", "Passage", "Word", "Kin", "Testament", "Compare"]
+VERSION = "0.3.27"
+KINDS = ["Book", "Chapter", "Section", "Passage", "Word", "Kin", "Testament", "Map", "Compare"]
 HISTORY_MAX = 30        # how many earlier searches and questions a drop-down keeps
 # A button turns this green while the box beside it holds something
 # not yet sent: a reminder that a click or Enter is still wanted
@@ -332,6 +332,15 @@ class ReaderWindow(QMainWindow):
         self.github_notice.found.connect(self.show_github_notice)
         self._build_menus()
         self._build_body()
+        # A newer dataset is named on a label of its own at the right of
+        # the status bar, so the next status message does not cover it;
+        # it stays until a dataset at least as new is open
+        self.newer_notes = {}       # "atlas" / "github" -> (file name, the line to show)
+        self.newer_label = QLabel()
+        self.newer_label.setStyleSheet("QLabel { background: #fff3c4; color: #5a4300; padding: 1px 8px; "
+                                       "border: 1px solid #d9b84a; border-radius: 3px; }")
+        self.newer_label.hide()
+        self.statusBar().addPermanentWidget(self.newer_label)
         self.statusBar().showMessage("Open a dataset: File > Open (a .wadb or a results.db)")
         QTimer.singleShot(0, lambda: self.open_at_start(path))
         QTimer.singleShot(0, self.check_github_at_start)
@@ -797,13 +806,27 @@ class ReaderWindow(QMainWindow):
     def hint_newer(self):
         """Say so on the status bar when Word Atlas has packed a dataset newer than the one open."""
         newest = newest_from_atlas()
-        if self.data is None or not newest:
-            return
-        open_now = self.data.source_path
-        if os.path.basename(newest) != os.path.basename(open_now) and \
-                os.path.getmtime(newest) > os.path.getmtime(open_now) + 2:
-            self.statusBar().showMessage(f"{self.data.describe()}.  Word Atlas has a newer dataset, "
-                                         f"{os.path.basename(newest)}: Tools tab > Fetch the newest dataset")
+        self.newer_notes.pop("atlas", None)
+        if self.data is not None and newest:
+            open_now = self.data.source_path
+            if os.path.basename(newest) != os.path.basename(open_now) and \
+                    os.path.getmtime(newest) > os.path.getmtime(open_now) + 2:
+                self.newer_notes["atlas"] = (os.path.basename(newest),
+                                             f"Word Atlas has a newer dataset, {os.path.basename(newest)}: "
+                                             "Tools tab > Fetch the newest dataset")
+        self.show_newer()
+
+    def show_newer(self):
+        """Show the newer-dataset label, or hide it when there is nothing newer than the open dataset."""
+        if self.data is not None:
+            open_name = os.path.basename(self.data.source_path)
+            for key in [k for k, (name, _) in self.newer_notes.items() if name == open_name]:
+                del self.newer_notes[key]       # the newer one is the one now open
+        lines = [line for _, line in self.newer_notes.values()]
+        self.newer_label.setText("   ".join(lines))
+        self.newer_label.setToolTip("A newer dataset than the one open.  It stays here until one at least "
+                                    "as new is opened.")
+        self.newer_label.setVisible(bool(lines))
 
     def check_github_at_start(self):
         """
@@ -825,9 +848,9 @@ class ReaderWindow(QMainWindow):
 
     def show_github_notice(self, name):
         """The status bar line for a newer dataset on GitHub (runs on the main thread)."""
-        base = self.statusBar().currentMessage()
-        note = "A newer dataset is on GitHub: Tools > Check for a newer dataset"
-        self.statusBar().showMessage(f"{base}.  {note}" if base and not base.endswith(note) else note)
+        self.newer_notes["github"] = (name, f"A newer dataset is on GitHub, {name}: "
+                                            "Tools > Check for a newer dataset")
+        self.show_newer()
 
     def open_dialog(self):
         # Start where the last dataset was fetched from (the Reader's own
@@ -889,6 +912,7 @@ class ReaderWindow(QMainWindow):
         save_settings(self.settings)
         self.setWindowTitle(f"Word Atlas Reader {VERSION}  -  {os.path.basename(path)}")
         self.statusBar().showMessage(data.describe())
+        self.hint_newer()
         self.run_box.blockSignals(True)
         self.run_box.clear()
         for run_id, version, started, note, n in data.runs():

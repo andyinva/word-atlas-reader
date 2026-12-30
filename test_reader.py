@@ -1006,6 +1006,8 @@ def _():
     assert tab.grid.rowCount() > 0
     tab.show_book("New")
     assert tab.norm_box.count() == 1 and tab.norm_box.itemText(0) == "against itself"
+    # The count line says what the norm box says (0.3.27)
+    assert tab.filter_line().startswith("New, against itself"), tab.filter_line()
     d.close()
     # A dataset without the tables: the tab says which dataset to open
     old = Dataset.open(old_sample())
@@ -1447,6 +1449,27 @@ def _():
         assert "builds/linux/WordAtlasReader/_internal/lib.so" in rels or \
             "builds/windows/WordAtlasReader/_internal/lib.so" in rels, rels
         assert not any("datasets" in r for r in rels), rels
+
+
+@test("Map pages have their place after Testament, and a newer dataset keeps its own label (0.3.27)")
+def _():
+    from PyQt6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication(sys.argv)
+    import word_atlas_reader as R
+    assert R.KINDS.index("Map") == R.KINDS.index("Testament") + 1
+    w = R.ReaderWindow()
+    w.open_path(SAMPLE)
+    app.processEvents()
+    assert w.newer_label.isHidden(), "a label shown with nothing newer"
+    w.newer_notes["github"] = ("word_atlas_9.9.9_2099-01-01.wadb", "A newer dataset is on GitHub")
+    w.show_newer()
+    w.statusBar().showMessage("another message")
+    assert not w.newer_label.isHidden() and "GitHub" in w.newer_label.text()
+    # Opening the newer one takes the label away
+    w.newer_notes["github"] = (os.path.basename(w.data.source_path), "A newer dataset is on GitHub")
+    w.show_newer()
+    assert w.newer_label.isHidden() and not w.newer_notes
+    w.close()
 
 
 @test("housekeeping: no em dash in any .py or .md, every .py compiles")

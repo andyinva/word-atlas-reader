@@ -28,11 +28,15 @@ a query rather than a search through sixty-six text files.
 Author: Andrew Hopkins (with Claude)
 """
 
+import ast
 import os
 import re
 import unicodedata
 import sqlite3
 import time
+
+# the Word Atlas report standard: the head every saved report carries, and where it is saved
+import atlas_report_head
 
 # The separator between the pages of a dossier, and its line count
 PAGE_SEPARATOR = "\n\n" + "=" * 110 + "\n\n"
@@ -144,6 +148,10 @@ class Report:
         self.sections = []
         self.started = time.perf_counter()
         self.timings = []       # (section title, start time), for --time
+        # The kind the results database files the page under; None takes the
+        # first word of the title (Book, Chapter ...).  A word map page says
+        # "Map" outright, since its title begins "Word map" (0.10.119)
+        self.kind = None
 
     def section(self, title, columns, note="", kind="table"):
         """Create, attach and return a new Section."""
@@ -298,13 +306,138 @@ def trim(report, top=None, only=None, quiet=False):
     return report
 
 
-def save(report, text, out_dir=None):
-    """Write the page under reports/ beside this script (or out_dir) and return the path."""
-    out_dir = out_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "reports")
-    os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, report.name + ".txt")
+# ---------------------------------------------------------------------------
+# The report standard for pages and dossiers (REPORT_STANDARD.md)
+# ---------------------------------------------------------------------------
+
+# What each kind of page holds, and the commands that write it.  The kind is
+# the first word of a page's file-safe name (book_joel, word_h1350 ...).
+PAGE_KINDS = {
+    "book": ("A book page: the book against the rest of the Bible.  Its signature words and formulas, "
+             "the neighbors of its leading words, its echoes of other books and within itself, its "
+             "reach and depth, and its sections.",
+             [("atlas_query.py book Joel", "the page of one book")]),
+    "chapter": ("A chapter page: one chapter against its book and against the Bible.  Its leading "
+                "and signature words, its formulas, a synopsis and the chapters most like it.",
+                [("atlas_query.py chapter Joel 2", "one chapter")]),
+    "word": ("A word page: one word at every scale.  How much it is used across the Bible, in each "
+             "testament and book, the words it keeps company with, and the verses behind the counts.",
+             [("atlas_query.py word day", "a word across the whole Bible"),
+              ("atlas_query.py word day Joel", "the same word with its neighbors in one book")]),
+    "kin": ("A kin page: the chapters of the Bible most like one chapter or passage, by the uncommon "
+            "words and phrases they share.",
+            [("atlas_query.py kin Ezekiel 47", "the kin of a chapter"),
+             ("atlas_query.py kin Ezekiel 47:1-12", "the kin of a range of verses")]),
+    "testament": ("A testament page: each book's home words and the map of which books share them.",
+                  [("atlas_query.py testament New", "one testament")]),
+    "compare": ("A compare page: two books set side by side, chapter against chapter, with the "
+                "verses and words they share.",
+                [("atlas_query.py compare Exodus x Leviticus", "two books")]),
+    "section": ("A section page: one section of a book (a named part, or a source) against the rest "
+                "of the book and the Bible.",
+                [("atlas_query.py section Psalms: Book II", "one section of a book")]),
+    "passage": ("A passage page: one named passage of the catalogue in metadata.db, with its words "
+                "and its kin.",
+                [("atlas_query.py passage Harlot city", "one named passage")]),
+    "theme": ("A theme page: a set of verses gathered by hand, with a strip of the canon showing how "
+              "far each chapter holds more of the theme than its length would give it, and the verses.",
+              [("atlas_query.py theme land_inheritance", "one theme")]),
+    "map": ("A word map page: one book of the Hebrew Old Testament at one level.  Its runs (word families "
+            "it uses far more than usual), its intersections (two families standing close again and again), "
+            "its crossroads verses and its echoes of other books.  Counted on the Hebrew by the corrected "
+            "word families, so a figure can differ a little from a book page.",
+            [("atlas_map.py Ruth", "the word map of one book, level 4 and up"),
+             ("atlas_map.py Ruth --level 3", "the same book, a fuller picture")]),
+    "dossier": ("A dossier: everything Word Atlas has about one book in one file.  The book page, the "
+                "book's rows of its testament page, the compare pages against its chief partners, its "
+                "section pages, every chapter page, and the word pages of its ten most key signature "
+                "words.  The pages are listed below this head by the line each begins on.",
+                [("atlas_query.py dossier Ezekiel", "everything about one book"),
+                 ("atlas_query.py dossier Ezekiel --brief", "the same with the chapter pages trimmed"),
+                 ("atlas_query.py dossier Isaiah, Hebrews, Mark", "several books, one file each"),
+                 ("atlas_query.py dossier all --results", "every book, and every page as rows in "
+                                                           "reports/results.db for the Reader")]),
+}
+PAGE_SWITCHES = [("--top N", "only the first N rows of every table"),
+                 ("--only LIST", "only the sections numbered so: --only 1,2,4a"),
+                 ("--quiet", "no section notes or footers"),
+                 ("--time", "print the seconds each section took"),
+                 ("--brief", "dossier only: chapter pages trimmed to their leading sections"),
+                 ("--results", "dossier only: also write every page as rows in reports/results.db")]
+# Terms every page uses, whatever its columns
+PAGE_TERMS = [("root", "The Hebrew or Greek word behind the English, by its Strong's number.  Every "
+                       "spelling of one root is counted together."),
+              ("scale", "The stretch of text a count is made over: the Bible, a testament, a book, a "
+                        "section, a chapter or a passage."),
+              ("signature word", "A word a text uses far more than the text around it does."),
+              ("formula", "A phrase of several words that recurs."),
+              ("echo", "A rare phrase shared between two texts."),
+              ("build line", "The line under the title saying which program version and which build of "
+                             "the atlas made the page, so the file says what made it.")]
+
+_COLUMN_HELP = None
+
+
+def column_help_texts():
+    """
+    The meanings of the column headings, read out of atlas_help.py without
+    importing it (atlas_help brings in Qt, and a report must be written
+    without Qt).  One wording serves the window's pointer help and the
+    glossary of every report.
+    """
+    global _COLUMN_HELP
+    if _COLUMN_HELP is None:
+        _COLUMN_HELP = {}
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "atlas_help.py")
+        try:
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "COLUMN_HELP":
+                    _COLUMN_HELP = ast.literal_eval(node.value)
+        except (OSError, SyntaxError, ValueError):
+            pass                         # no help texts: the glossary keeps to the page terms
+    return _COLUMN_HELP
+
+
+def page_glossary(reports):
+    """(term, meaning) for the pages given: the page terms, then every column heading they use."""
+    texts = column_help_texts()
+    entries, seen = list(PAGE_TERMS), {t for t, _ in PAGE_TERMS}
+    for report in reports:
+        for sec in report.sections:
+            for heading in sec.columns or []:
+                if heading in texts and heading not in seen:
+                    seen.add(heading)
+                    # the pointer help ends some notes with what a click does; a file has no clicks
+                    meaning = re.sub(r"\s*Double-click[^.]*\.", "", texts[heading]).strip()
+                    entries.append((heading, meaning))
+    return entries
+
+
+def standard_head(name, title, path, reports=(), atlas=None):
+    """The lines of the standard head for a page or dossier saved at path."""
+    kind = atlas_report_head.kind_of(name)
+    holds, examples = PAGE_KINDS.get(kind, (
+        "A Word Atlas page.  Its sections are listed below.", [("atlas_query.py book Joel", "a book page")]))
+    built = ["atlas.db (the counts, made by build_atlas.py from the King James text and its Strong's tags)"]
+    if atlas is not None:
+        built.append(atlas.build_line())
+    top = atlas_report_head.ReportHead(
+        title=title, script="atlas_map.py" if kind == "map" else "atlas_query.py", holds=holds, more_terms=page_glossary(reports),
+        examples=examples, switches=PAGE_SWITCHES, built_from=built,
+        folder=atlas_report_head.short_folder(atlas_report_head.PROGRAM_DIR), python="venv/bin/python")
+    return top.lines(path)
+
+
+def save(report, text, out_dir=None, atlas=None):
+    """
+    Write the page as reports/<kind>/<name>_report.txt beside this script
+    (or under out_dir), with the standard head above it, and return the path.
+    """
+    path = atlas_report_head.report_file(report.name, reports_dir=out_dir)
     with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
+        f.write("\n".join(standard_head(report.name, report.title, path, [report], atlas)) + "\n" + text)
     return path
 
 
@@ -347,7 +480,7 @@ CREATE TABLE IF NOT EXISTS pages (
     run_id      INTEGER NOT NULL REFERENCES runs(run_id),
     name        TEXT NOT NULL,           -- the report's file-safe name
     title       TEXT NOT NULL,
-    kind        TEXT NOT NULL,           -- Book, Chapter, Section, Passage, Word, Kin, Testament, Compare, Theme
+    kind        TEXT NOT NULL,           -- Book, Chapter, Section, Passage, Word, Kin, Testament, Compare, Theme, Map
     notes       TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sections (
@@ -650,7 +783,7 @@ SCHEMA_NOTES = [
     ("pages", "run_id", "The run that wrote it (runs.run_id).", "integer"),
     ("pages", "name", "The page's file-safe name, as reports/<name>.txt would have it.", "text"),
     ("pages", "title", "The page's title as printed at its head.", "text"),
-    ("pages", "kind", "Book, Chapter, Section, Passage, Word, Kin, Testament, Compare or Theme.", "text"),
+    ("pages", "kind", "Book, Chapter, Section, Passage, Word, Kin, Testament, Compare, Theme or Map (a book's word map, 0.10.119).", "text"),
     ("pages", "notes", "The lines printed under the title, one per line.", "text"),
     ("sections", "", "One row per table on a page.", ""),
     ("sections", "section_id", "The table's number.", "integer"),
@@ -955,7 +1088,7 @@ SCHEMA_NOTES = [
     ("brief", "weight", "bible, books, book (counts), home (book, count, keyness), hapax, rare; priority (rank, "
                         "of, score, difficulty) from the workbench's word_priority when its path is given.",
      "object"),
-    ("brief", "echoes", "Verse brief: [partner, phrase, roots, here, there (texts with the shared words in « »), "
+    ("brief", "echoes", "Verse brief: [partner, phrase, words (its length in words), roots, here, there (texts with the shared words in « »), "
                         "greek (confirmed true, false or null; run [lemmas])]; null without atlas.db.", "list"),
     ("brief", "quotations", "Verse brief: [here, there, verdict, quotation (true for a quotation, false for a "
                             "verse only read against it), both, septuagint_only, hebrew_only, votes, greek_nt, "
@@ -1302,7 +1435,7 @@ class ResultsWriter:
                                    (run_id, report.title)).fetchone()
         if existing:
             return existing[0]
-        kind = report.title.split(" ")[0]
+        kind = getattr(report, "kind", None) or report.title.split(" ")[0]
         cur = self.db.execute("INSERT INTO pages (run_id, name, title, kind, notes) VALUES (?, ?, ?, ?, ?)",
                               (run_id, report.name, report.title, kind, "\n".join(report.notes)))
         page_id = cur.lastrowid

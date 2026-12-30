@@ -22,6 +22,7 @@ Pages: book_page, chapter_page, word_page, kin_page.
 Author: Andrew Hopkins (with Claude)
 """
 
+import json
 import math
 import os
 import re
@@ -32,6 +33,9 @@ from collections import Counter, defaultdict
 from atlas_function import book_table as function_book_table, section_table as function_section_table
 from atlas_septuagint import vocabulary_sections as septuagint_vocabulary_sections, \
     echoes_section as septuagint_echoes_section
+import atlas_listed
+from atlas_grammar import grammar_sections
+import atlas_translations
 from atlas_sections import (FEW_WORDS, SMALL_WORDS, divisions_of, find_section, sections_of, section_date,
                             section_of, seam_chapters, span_text, cross_divisions, find_cross_section,
                             cross_sections_of_book, is_cross_group, parts_text)
@@ -42,6 +46,8 @@ from atlas_text import (ATLAS_PATH, ECHO_MAX_TOTAL, FOCUS_MIN_OCCURRENCES,
                         Stemmer, has_substance, log_likelihood, relation_in_time, trim_formula, BOOK_DATES,
                         CRITICAL_DATES, DISPUTED_DATES, dating_dispute)
 
+import atlas_translit
+
 # A Strong's number as a root or inside a printed label ("lord H3068")
 STRONGS_IN_TEXT = re.compile(r"(?:^|\s|\()([HG]\d{1,5})(?:$|\s|\))")
 
@@ -51,7 +57,7 @@ def is_strongs(root):
     return bool(root) and root[0] in "HG" and root[1:].isdigit()
 
 
-VERSION = "0.10.74"   # the program version; the window title and every report print it
+VERSION = "0.10.119"   # the program version; the window title and every report print it
 
 TOP_N = 25          # rows per table
 COMPANY_N = 15      # rows per neighbors column
@@ -267,11 +273,15 @@ class Atlas:
         self._capital_counts = cache
         return cache
 
-    def form(self, root):
+    def form(self, root, original=None):
         """
         A root as the pages print it: its commonest spelling, and, when
         the root is a Strong's number, the number after it ("lord H3068",
-        "lord H136") so two roots with one English spelling stay apart.
+        "lord H136") so two roots with one English spelling stay apart,
+        then the Hebrew or Greek word and its transliteration when
+        atlas_translit.SHOW_ORIGINAL is on ("hosts H6635 צָבָא tsava").
+        original=False gives the form without them, for code that takes
+        the spelling back apart.
         """
         # On a book or chapter page the spelling is the scope's own
         # commonest: H1540 is "captive" across the Bible but "uncover"
@@ -293,10 +303,16 @@ class Atlas:
             if companion:
                 joined = JOINED_RENDERINGS.get((spelling, companion))
                 if joined:
-                    return f"{joined} {root}"
-                return f"{spelling} ({companion}) {root}"
-            return f"{spelling} {root}"
+                    return f"{joined} {self.number(root, original)}"
+                return f"{spelling} ({companion}) {self.number(root, original)}"
+            return f"{spelling} {self.number(root, original)}"
         return spelling
+
+    def number(self, root, original=None):
+        """A Strong's number as printed: with its Hebrew or Greek and transliteration when SHOW_ORIGINAL is on."""
+        if original is False:
+            return root
+        return atlas_translit.with_original(root, show=original)
 
     def companions(self):
         """
@@ -341,18 +357,57 @@ class Atlas:
                     best[root] = (surface, n)
             self._scope_forms.append({r: sp for r, (sp, n) in best.items()})
 
+    def use_scope_verses(self, verse_ids, book=None):
+        """
+        Make form() prefer the commonest spellings of a set of verses (a
+        passage), then of one book.  A passage across books takes its own
+        spelling, not its first book's: H727 is "ark" 63 times in "Ransom
+        and rest" but "coffin" in Genesis, its first book, where Joseph's
+        coffin is the one use.
+        """
+        self.use_scope(book)
+        best = {}
+        ids = list(verse_ids)
+        for i in range(0, len(ids), 900):            # SQLite's limit on bound values
+            chunk = ids[i:i + 900]
+            marks = ",".join("?" * len(chunk))
+            for root, surface, n in self.db.execute(
+                    f"SELECT root, surface, COUNT(*) FROM tokens WHERE verse_id IN ({marks}) AND is_stop = 0 "
+                    "GROUP BY root, surface", chunk):
+                key = (root, surface)
+                best[key] = best.get(key, 0) + n
+        forms = {}
+        for (root, surface), n in best.items():
+            if root not in forms or n > forms[root][1]:
+                forms[root] = (surface, n)
+        self._scope_forms.insert(0, {r: sp for r, (sp, n) in forms.items()})
+
     def lexicon_entry(self, root):
         """(original word, KJV glosses, Strong's definition) for a number, or None."""
         return self.lexicon.get(root)
 
     def gloss(self, root):
-        """A short line for a Strong's number: 'יְהֹוָה: Jehovah, the Lord'."""
+        """A short line for a Strong's number: 'יהוה YHWH: Jehovah, the Lord'."""
         entry = self.lexicon.get(root)
         if not entry:
             return ""
         word, kjv_def, strongs_def = entry
         text = clean_gloss(kjv_def or strongs_def, 80)
+        word = self.original_word(root, word)
         return f"{word}: {text}" if word else text
+
+    def original_word(self, root, fallback=""):
+        """
+        The Hebrew or Greek word of a number with its transliteration
+        ('צָבָא tsava') from lexicon_forms (the tagged text's form where it
+        has one), or the lexicon's word alone when the table lacks the
+        number or SHOW_ORIGINAL is off.
+        """
+        if atlas_translit.SHOW_ORIGINAL:
+            shown = atlas_translit.original(root)
+            if shown:
+                return shown
+        return fallback or ""
 
     def aramaic_roots(self):
         """
@@ -597,11 +652,23 @@ class Atlas:
                 return f"local rendering: '{form}' ({n_here} of the Bible's {n_all}, {what})"
         return None
 
-    def spellings(self, root, limit=6, book=None, chapter=None):
+    def spellings(self, root, limit=6, book=None, chapter=None, verse_ids=None):
         """How the text spells a root, commonest first: [(surface, count)],
-        across the Bible or within one book or chapter."""
+        across the Bible, within one book or chapter, or within a set of
+        verses (a passage)."""
         # Absorbed words ("thus" folded into H559, "burnt" into H5930) are
         # stop tokens carrying the root and are not spellings of it
+        if verse_ids is not None:
+            counts = Counter()
+            ids = list(verse_ids)
+            for i in range(0, len(ids), 900):        # SQLite's limit on bound values
+                chunk = ids[i:i + 900]
+                marks = ",".join("?" * len(chunk))
+                for surface, n in self.db.execute(
+                        f"SELECT surface, COUNT(*) FROM tokens WHERE root = ? AND is_stop = 0 "
+                        f"AND verse_id IN ({marks}) GROUP BY surface", [root] + chunk):
+                    counts[surface] += n
+            return counts.most_common(limit)
         if book is None:
             return [(r[0], r[1]) for r in self.db.execute(
                 "SELECT surface, COUNT(*) FROM tokens WHERE root = ? AND is_stop = 0 GROUP BY surface "
@@ -791,8 +858,13 @@ class Atlas:
         gloss = self.settings.get("tags_absorbed_by_gloss")
         rules = (f"gloss rule on ({gloss} absorbed)" if gloss else
                  "built before the gloss rule of 0.9.7: rebuild with build_atlas.py")
-        return (f"Word Atlas {VERSION}; build '{label}' made {self.settings.get('built', '?')}, "
+        line = (f"Word Atlas {VERSION}; build '{label}' made {self.settings.get('built', '?')}, "
                 f"roots {roots}, {rules}, window {self.window}, {self.settings.get('translation', '')}.")
+        # The themes the build carries (atlas_themes.py), when it has any
+        themes = self.settings.get("themes")
+        if themes:
+            line += f" Themes: {themes}."
+        return line
 
     def english_stems(self):
         """
@@ -880,10 +952,12 @@ class Atlas:
 
     # -- growing formulas (same idea as phase 1, now against stored strings) --------
 
-    def grow_formula(self, phrase, word_strings):
+    def grow_formula(self, phrase, word_strings, trim=True):
         """
         Extend a formula left and right for as long as every verse in
-        word_strings continues it with the same word, then tidy it.
+        word_strings continues it with the same word, then tidy it
+        (trim=False keeps the run whole, so its length can be counted
+        before the tidying drops a leading or trailing small word).
         """
         while True:
             grew = False
@@ -913,7 +987,7 @@ class Atlas:
                     phrase = f"{phrase} {word}" if side == "right" else f"{word} {phrase}"
                     grew = True
             if not grew:
-                return trim_formula(phrase)
+                return trim_formula(phrase) if trim else phrase
 
     # -- lookups for the window ------------------------------------------------------
 
@@ -1312,11 +1386,11 @@ def signature_words_section(atlas, report, title, rows, n_scope, scope_label,
                     # the root's own spelling is printed joined: 'son-in-law'
                     # for H2859 in 1 Samuel 18, where the Bible has father-in-law
                     if kind == "absorbed word":
-                        spelling = atlas.form(root).rsplit(" ", 1)[0].split(" (")[0].split("-")[-1]
+                        spelling = atlas.form(root, original=False).rsplit(" ", 1)[0].split(" (")[0].split("-")[-1]
                         joined = JOINED_RENDERINGS.get((spelling, form))
                         if joined:
                             return (f"'{joined}' for {root} ({n_here} of the Bible's {n_all}; "
-                                    f"{atlas.form(root).rsplit(' ', 1)[0]} elsewhere)")
+                                    f"{atlas.form(root, original=False).rsplit(' ', 1)[0]} elsewhere)")
                     return (f"'{form}' for {atlas.form(root)} ({n_here} of the Bible's {n_all}"
                             + (", absorbed word" if kind == "absorbed word" else "") + ")")
                 sec.footer.append("Local renderings (forms this book owns, over every root): " + "; ".join(
@@ -1891,7 +1965,7 @@ def richness_section(atlas, report, title, book, peers, group):
     richness_cache_save(atlas)
 
 
-def lexicon_section(atlas, report, title, roots, book=None, chapter=None, scope_label="Bible"):
+def lexicon_section(atlas, report, title, roots, book=None, chapter=None, scope_label="Bible", verse_ids=None):
     """
     The Hebrew or Greek behind a signature words table: each root with
     its original word from Strong's dictionary, the KJV glosses, and
@@ -1914,9 +1988,11 @@ def lexicon_section(atlas, report, title, roots, book=None, chapter=None, scope_
     for root in numbered:
         word, kjv_def, strongs_def = atlas.lexicon_entry(root)
         glosses = clean_gloss(kjv_def or strongs_def)
-        here = ", ".join(f"{sp} {n}" for sp, n in atlas.spellings(root, limit=5, book=book, chapter=chapter))
+        here = ", ".join(f"{sp} {n}" for sp, n in atlas.spellings(root, limit=5, book=book, chapter=chapter,
+                                                                    verse_ids=verse_ids))
         bible = ", ".join(f"{sp} {n}" for sp, n in atlas.spellings(root, limit=5))
-        sec.add([atlas.form(root), word, glosses, here, bible], link={"word": root})
+        sec.add([atlas.form(root, original=False), atlas.original_word(root, word), glosses, here, bible],
+                link={"word": root})
 
 
 def signature_formulas_section(atlas, report, title, verses, book, n_scope):
@@ -2022,6 +2098,69 @@ def neighbors_section(atlas, report, title, scope, root, word, scope_label):
                 link={"word": l["neighbor"], "book": scope, "pair": root} if l else None)
 
 
+CITED_ROOT_N = 12       # rows added to table 4 for cited pairs that share a rare root, at most
+
+
+def cited_root_rows(atlas, sec, cited, crossrefs, width):
+    """
+    The rabbinic readings the echo tables miss because they rest on one
+    word: of the cited pairs (CITED_STRONG passages or more) from the
+    text's verses to other books that no echo holds, those whose two
+    verses share a rare root (rarer than one word in two thousand, as
+    6c counts kin) in any order, added as rows graded 'cited, N roots',
+    the shared words as each verse spells them, the strongest first.
+    Rashi's first comment comes in this way: Genesis 1:1 with Jeremiah
+    2:3, 'the beginning' and 'the firstfruits' one Hebrew root; so does
+    the evening prayer's derivation, Genesis 28:11 with Jeremiah 7:16,
+    'lighted' and 'intercession' both paga.
+    """
+    data = getattr(sec, cited.KEY, None)
+    if not data:
+        return
+    threshold = math.log(2000)
+    strongs = atlas.roots_mode == "strongs"
+    cache = {}
+
+    def rare_roots(ref):
+        if ref not in cache:
+            row = atlas.verse_by_reference(ref)
+            words = {}
+            if row is not None:
+                for surface, root in atlas.db.execute(
+                        "SELECT surface, root FROM tokens WHERE verse_id = ? AND is_stop = 0 ORDER BY position",
+                        (row["verse_id"],)):
+                    if (strongs and not is_strongs(root)) or atlas.rarity(root) < threshold:
+                        continue
+                    words.setdefault(root, surface)
+            cache[ref] = words
+        return cache[ref]
+
+    found = []
+    for n, (this, other, passages) in data["links"].items():
+        if n in data["held"] or passages < cited.STRONG:
+            continue
+        here_ref, there_ref = atlas_listed.CrossRefs.text(this), atlas_listed.CrossRefs.text(other)
+        a, b = rare_roots(here_ref), rare_roots(there_ref)
+        shared = sorted(set(a) & set(b), key=lambda r: -atlas.rarity(r))
+        if shared:
+            found.append((passages, shared, here_ref, there_ref, a, b))
+    if not found:
+        return
+    found.sort(key=lambda f: (-f[0], f[2], f[3]))
+    for passages, shared, here_ref, there_ref, a, b in found[:CITED_ROOT_N]:
+        words = ", ".join(a[r] if a[r] == b[r] else f"{a[r]} / {b[r]}" for r in shared)
+        row = [words, f"cited, {len(shared)} root{'s' if len(shared) > 1 else ''}", here_ref, there_ref]
+        if crossrefs.available:
+            votes = crossrefs.votes(here_ref, there_ref)
+            row.append(votes if votes is not None else "")
+        row.append(passages)
+        row.extend([""] * (width - len(row)))
+        sec.add(row, refs=[here_ref, there_ref], link={"phrase": words, "key": " ".join(shared)})
+    sec.footer.append(f"{len(found)} cited pairs ({cited.STRONG} or more passages) that no echo holds share a rare "
+                      f"root in any order and are added as rows graded 'cited, N roots'"
+                      + (f"; {len(found) - CITED_ROOT_N} more not shown" if len(found) > CITED_ROOT_N else "") + ".")
+
+
 def echoes_section(atlas, report, title, book, chapter=None, scope_name=None, date=None,
                    verse_ids=None, books=None):
     """
@@ -2089,7 +2228,7 @@ def echoes_section(atlas, report, title, book, chapter=None, scope_name=None, da
             return atlas.content_units(phrase)
         return tuple(atlas.root_of(w) for w in phrase.split() if w not in STOPLIST)
 
-    kept = {}                 # root key -> [phrase, here, there]
+    kept = {}                 # root key -> [phrase, here, there, wordings found]
     order = []
     for phrase, here, there in found:
         if len(kept) >= ECHO_N * 2:
@@ -2115,12 +2254,29 @@ def echoes_section(atlas, report, title, book, chapter=None, scope_name=None, da
                 entry[0] = grown
             entry[1] = list(dict.fromkeys(entry[1] + list(here)))
             entry[2] = list(dict.fromkeys(entry[2] + list(there)))
+            if english:
+                entry[3].append(bare)
             continue
-        kept[key] = [grown, list(here), list(there)]
+        # The wordings as found (before growing) are kept for the other
+        # translations' index, which holds runs of 3 to 5 words
+        kept[key] = [grown, list(here), list(there), [bare] if english else []]
         order.append(key)
 
+    crossrefs = atlas_listed.get(atlas)
+    # The second web, the pairs the rabbinic library cites together, is
+    # of Old Testament verses only, so a page whose text is all New
+    # Testament is spared an empty column
+    cited = atlas_listed.get_cited(atlas)
+    old_testament = any(atlas.book_info[b]["testament"] == "Old" for b in books)
+    cited_on = cited.available and old_testament
+    translations = atlas_translations.get(atlas)
+    columns = ["echo", "grade", "here", "elsewhere"] + (["listed"] if crossrefs.available else [])
+    if cited_on:
+        columns.append("cited")
+    if translations.available:
+        columns += atlas_translations.COLUMNS
     sec = report.section(
-        title, ["echo", "grade", "here", "elsewhere"],
+        title, columns,
         note=f"Shared runs of words, found as formulas of 3 to 5 words and then grown to the whole "
              f"run the two places share (so an echo may be a whole sentence), that occur here and in "
              f"another book, and in no more "
@@ -2136,9 +2292,25 @@ def echoes_section(atlas, report, title, book, chapter=None, scope_name=None, da
              + f"  'quotation' marks an echo of {QUOTE_MIN_WORDS} or more words found in exactly two "
                f"verses of the whole Bible: the strongest kind of evidence the table has; 'by English' "
                f"an echo across the testaments that meets the same test by wording alone, weaker "
-               f"evidence, since the translators' idiom can make it.")
+               f"evidence, since the translators' idiom can make it."
+             + ("  'listed' is the readers' votes for a cross reference between a verse on each side, the "
+                "highest when several verses stand on a side "
+                "(OpenBible.info, built on the Treasury of Scripture Knowledge): a figure means the "
+                "connection was known, blank that it was not listed, which makes it a new find or a "
+                "false one; a listed link may be a shared theme as easily as a quotation."
+                if crossrefs.available else "")
+             + ("  'cited' is how many passages of the rabbinic library (the Mishnah, the Talmuds, the Midrash and "
+                "the commentators, from Sefaria's links) cite a verse on each side of the echo together, a "
+                "commentary on one verse citing the other counted as a passage; blank, never cited together.  "
+                "The rabbis read two verses together for a word they share, one word as often as a phrase, "
+                "so the pairs they cite are made as the echoes are but on a lower floor; a cited pair the "
+                f"echoes miss that shares a rare root is added as a row graded 'cited, N roots' (from "
+                f"{atlas_listed.CITED_STRONG} passages)."
+                if cited_on else "")
+             + (atlas_translations.note_for(translations) if translations.available else ""))
+    supports = []             # the other translations' verdicts on the English echoes shown
     for key in order[:ECHO_N]:
-        phrase, here, there = kept[key]
+        phrase, here, there, wordings = kept[key]
         shown = atlas.display_of(phrase, here + there) if by_roots else phrase
         # Quotation grade: five or more words, in exactly two verses of the Bible
         # An echo found by English wording across the testaments passes the
@@ -2148,10 +2320,42 @@ def echoes_section(atlas, report, title, book, chapter=None, scope_name=None, da
             grade = "by English" if phrase.startswith("en:") else "quotation"
         else:
             grade = ""
-        sec.add([shown, grade, ", ".join(here), ", ".join(there)], refs=here + there,
-                link={"phrase": shown, "key": phrase})
+        row = [shown, grade, ", ".join(here), ", ".join(there)]
+        if crossrefs.available:
+            votes = crossrefs.votes_for_pairs(here, there)
+            row.append(votes if votes is not None else "")
+        if cited_on:
+            passages = cited.votes_for_pairs(here, there)
+            row.append(passages if passages is not None else "")
+        if translations.available:
+            # Only an echo found by English wording is asked of the other
+            # translations; one by root is the originals' own already
+            if wordings:
+                support = translations.support_of_echo(shown, here, there, wordings)
+                supports.append((support, list(here), list(there)))
+                row.extend(support.cells())
+            else:
+                row.extend(["", ""])
+        sec.add(row, refs=here + there, link={"phrase": shown, "key": phrase})
     # An echo found by root and again by wording shows once
     sec.merge_duplicates(score_column="grade")
+    # The outside check: the well-voted listed links from these verses
+    # to other books, how many the table holds, the strongest it lacks
+    if verse_ids is not None:
+        scope = [r[0] for r in atlas.db.execute(
+            "SELECT reference FROM verses WHERE verse_id IN (" + ",".join("?" * len(ids)) + ")", ids)]
+    else:
+        scope = atlas_listed.scope_refs(atlas, book, chapter if is_range else ([chapter] if chapter else None))
+    other_books = set(atlas.books) - set(books)
+    candidates = {(h, t) for _, here_, there_ in found for h in here_ for t in there_}
+    atlas_listed.footer_for(sec, crossrefs, scope, other_books=other_books, what="other books",
+                            found=candidates)
+    if cited_on:
+        atlas_listed.footer_for(sec, cited, scope, other_books=other_books, what="other books",
+                                found=candidates)
+        cited_root_rows(atlas, sec, cited, crossrefs, len(columns))
+    if translations.available:
+        atlas_translations.footer_for(sec, translations, supports)
     if len(found) > ECHO_N:
         sec.footer.append(f"{len(found) - ECHO_N} more candidate echoes not shown; the tallies "
                           f"below count all of them.")
@@ -2694,6 +2898,8 @@ def book_page(atlas, book_name):
     # tested by root
     far = "Greek Old Testament" if info["testament"] == "New" else "New Testament, in Greek"
     septuagint_echoes_section(atlas, report, f"4e. Septuagint echoes [{book}] -> {far}", book)
+    atlas_listed.reconcile(report)
+    atlas_translations.reconcile(report)
     if atlas.has_depth:
         reach_depth_section(atlas, report, f"5. Reach and depth [{book}]", book, info)
     if info["chapters"] > 2:
@@ -2717,6 +2923,10 @@ def book_page(atlas, book_name):
         for group, division, name, parts in crossing:
             sec.add([name, parts_text(parts), f"{group}: {division}"],
                     link={"book": book, "chapter": next(chs[0] for b, chs in parts if b == book), "section": name})
+    # 7v and 7p: the verbs by chapter and the two halves of the poetic
+    # verses, from the grammar layer of lxx.db (atlas_grammar.py, the
+    # structure trial's verb and half-verse measures, 2026-10-19)
+    grammar_sections(atlas, report, book, info)
     return report
 
 
@@ -3038,6 +3248,8 @@ def section_page(atlas, book_name, section_name):
                    scope_name=label, date=section_date(book, name))
     far = "Greek Old Testament" if atlas.book_info[book]["testament"] == "New" else "New Testament, in Greek"
     septuagint_echoes_section(atlas, report, f"4e. Septuagint echoes [{label}] -> {far}", book, chapters)
+    atlas_listed.reconcile(report)
+    atlas_translations.reconcile(report)
     if len(chapters) > 1:
         within_book_section(atlas, report, f"6. Echoes within [{label}]: chapter against chapter",
                             book, chapter_range=chapters)
@@ -3112,6 +3324,8 @@ def cross_section_page(atlas, name, group=None):
     for book, chs in parts:
         septuagint_echoes_section(atlas, report, f"4e. Septuagint echoes [{name}: {book} {span_text(chs)}] -> {far}",
                                   book, chs)
+    atlas_listed.reconcile(report)
+    atlas_translations.reconcile(report)
 
     # 7. The division at section scale: every section of it, with its
     # leading words against the rest of the touched books
@@ -3243,8 +3457,9 @@ def passage_page(atlas, name):
             end = f"{c2}" if v2 >= 999 else f"{c2}:{v2}"
             spans.append(f"{book} {c1}:{v1}-{end}")
     label = f"Passage: {key}"
-    atlas.use_scope(books[0])
     ids = [v["verse_id"] for v in verses]
+    # The passage's own commonest spelling of each root, then its first book's
+    atlas.use_scope_verses(ids, books[0])
     refs_of = {v["verse_id"]: v["reference"] for v in verses}
     n_scope = sum(len(v["word_string"].split()) for v in verses)
     chapters = sorted({(v["book"], v["chapter"]) for v in verses}, key=lambda bc: (atlas.books.index(bc[0]), bc[1]))
@@ -3260,7 +3475,7 @@ def passage_page(atlas, name):
 
     top = verses_signature_section(atlas, report, f"1. Signature words [{label}]", verses, label, books,
                                    n_scope, len(chapters), "passage")
-    lexicon_section(atlas, report, f"1. Signature words [{label}]", top, books[0], None, "passage")
+    lexicon_section(atlas, report, f"1. Signature words [{label}]", top, books[0], None, "passage", verse_ids=ids)
 
     signature_formulas_section(atlas, report, f"2. Signature formulas [{label}]", verses, books[0], n_scope)
     if len(books) > 1:
@@ -3502,6 +3717,36 @@ def within_book_section(atlas, report, title, book, chapter_range=None):
     sec.footer.append("Strongest pairs: " + "; ".join(
         f"{a} and {b} ({round(w)}, {cell_count[(a, b)]} phrases: \"{cell_best[(a, b)][1]}\")"
         for (a, b), w in strongest) + ".")
+    # The outside check for the map: of the well-voted listed links
+    # between different chapters of this book, how many fall on a
+    # chapter pair the map lights (any shared weight), and the strongest
+    # that fall on a dark cell
+    # Done for each web at hand: the readers' cross references, and
+    # (0.10.81) the pairs the rabbinic library cites together
+    for web in atlas_listed.webs(atlas):
+        scope = atlas_listed.scope_refs(atlas, book, chapters_all if chapter_range is not None else None)
+        links = web.links_from(scope, same_book=book)
+        if not links and web is not atlas_listed.get(atlas):
+            continue                      # a New Testament book has no cited pairs: no line
+        lit, dark = 0, {}
+        for n, (this, other, votes) in links.items():
+            fc, tc = this[1], other[1]
+            if tc not in index or fc not in index:
+                continue
+            if cell_weight.get((min(fc, tc), max(fc, tc)), 0) > 0:
+                lit += 1
+            else:
+                dark[n] = (this, other, votes)
+        line = (f"{web.LABEL} ({web.MIN} or more {web.UNIT}) between different chapters of "
+                f"{book}: {lit + len(dark)}; {lit} fall on a pair the map lights.")
+        if dark:
+            top = sorted(dark.items(), key=lambda kv: (-kv[1][2], kv[0]))[:atlas_listed.NAME_MOST]
+            text = atlas_listed.CrossRefs.text
+            line += "  Strongest on a dark pair: " + "; ".join(f"{text(a)} -> {text(b)} ({v})" for n, (a, b, v) in top)
+            if len(dark) > atlas_listed.NAME_MOST:
+                line += f"; and {len(dark) - atlas_listed.NAME_MOST} more"
+            line += "."
+        sec.footer.append(line + "  " + web.CREDIT)
 
     # Chapter to chapter: each chapter's strongest partner in the book,
     # so the mirror (Exodus 25 to 37, 26 to 36 ...) and the plague block
@@ -3870,8 +4115,12 @@ def reach_depth_section(atlas, report, title, book, info):
         chosen.setdefault(r["root"], r)
     for r in sorted(chosen.values(), key=lambda r: -r["keyness"]):
         reach = round(100 * r["chapters_reached"] / info["chapters"])
+        # A word spread evenly has no deepest chapter (depth 0, no
+        # depth_chapter stored): '.' rather than "Nahum None", which the
+        # canon-wide rerun of 0.10.101 found on six book pages
+        deepest = f"{book} {r['depth_chapter']}" if r["depth_chapter"] is not None else "."
         sec.add([atlas.form(r["root"]), reach, round(r["depth"] or 0, 1),
-                 f"{book} {r['depth_chapter']}", r["weight"], round(r["keyness"], 1)],
+                 deepest, r["weight"], round(r["keyness"], 1)],
                 link={"word": r["root"], "book": book, "chapter": r["depth_chapter"]})
 
 
@@ -3945,6 +4194,8 @@ def chapter_page(atlas, book_name, chapter):
     echoes_section(atlas, report, f"4. Echoes [{label}] -> other books", book, chapter)
     far = "Greek Old Testament" if atlas.book_info[book]["testament"] == "New" else "New Testament, in Greek"
     septuagint_echoes_section(atlas, report, f"4e. Septuagint echoes [{label}] -> {far}", book, [chapter])
+    atlas_listed.reconcile(report)
+    atlas_translations.reconcile(report)
     synopsis_section(atlas, report, book, chapter, verses)
     kin_section(atlas, report, book, chapter)
     return report
@@ -4079,7 +4330,8 @@ def word_page(atlas, word, book_name=None, exact=False):
                      "Double-click another to turn to its page.")
             for r, n in behind[:12]:
                 entry = atlas.lexicon_entry(r) or ("", "", "")
-                sec.add([atlas.form(r), n, entry[0], clean_gloss(entry[1] or entry[2])], link={"word": r})
+                sec.add([atlas.form(r, original=False), n, atlas.original_word(r, entry[0]),
+                         clean_gloss(entry[1] or entry[2])], link={"word": r})
 
     sec = report.section(
         f"1. Shadow map '{atlas.form(root)}' [each book]",
@@ -4747,4 +4999,220 @@ def kin_page(atlas, book_name, chapter):
         sec.add([f"{b} {c}", round(total, 1), len(shared), order, f"{source_ref[s_id]} / {ref}", words]
                 + ([by] if strongs else []),
                 refs=refs, link={"book": b, "chapter": c})
+    return report
+
+
+# ===========================================================================
+# Themes (atlas_themes.py): the Theme page
+# ===========================================================================
+
+def theme_list(atlas):
+    """
+    The themes this build carries, as {theme id: name}, in name order.
+    An empty dict for a build made before themes (0.10.109): it has no
+    theme tables, and a rebuild adds them.
+    """
+    try:
+        return {r[0]: r[1] for r in atlas.db.execute("SELECT theme_id, name FROM theme ORDER BY name")}
+    except sqlite3.Error:
+        return {}
+
+
+def find_theme(atlas, text):
+    """A theme given by id or by name (any case) -> its id, or None."""
+    themes = theme_list(atlas)
+    text = (text or "").strip().lower()
+    for tid, name in themes.items():
+        if text in (tid.lower(), name.lower()):
+            return tid
+    return None
+
+
+def range_lift(observed, expected, cushion):
+    """The lift of several chapters taken together: their counts summed, the same formula."""
+    return (observed + cushion) / (expected + cushion)
+
+
+def theme_page(atlas, name):
+    """
+    The page of a theme: a hand-made set of verses that belong together
+    (themes/*.json, loaded into the build by atlas_themes.py).
+
+    1. The strip: one cell per chapter of the canon in order, shaded by
+       the lift per chapter (the theme's verses in the chapter against
+       what its length would give them by chance), core verses or core
+       plus borderline; the table beneath lists the chapters that hold
+       any theme verse.
+    2. By book, 3. by section: the same counts summed, with the lift of
+       the whole range.
+    4. The verses, core, borderline and excluded, each with its reason.
+    5. The references the atlas could not match, if any.
+    6. The companion terms, when the theme names some.
+    """
+    tid = find_theme(atlas, name)
+    if tid is None:
+        known = ", ".join(f"{i} ({n})" for i, n in theme_list(atlas).items()) or \
+            "(none: put a theme file in themes/ and rebuild, or run python3 atlas_themes.py load)"
+        raise ValueError(f"No theme named '{name}'.  Known themes: {known}.")
+    db = atlas.db
+    theme = db.execute("SELECT * FROM theme WHERE theme_id = ?", (tid,)).fetchone()
+    cushion = float(theme["cushion"])
+    strip = db.execute("SELECT * FROM theme_strip WHERE theme_id = ? ORDER BY position", (tid,)).fetchall()
+    verses = db.execute("SELECT * FROM theme_verse WHERE theme_id = ? ORDER BY position", (tid,)).fetchall()
+    problems = db.execute("SELECT reference, problem FROM theme_problem WHERE theme_id = ?", (tid,)).fetchall()
+    terms = db.execute("SELECT strongs, root, note FROM theme_term WHERE theme_id = ? ORDER BY strongs, root",
+                       (tid,)).fetchall()
+    counts = Counter(v["role"] for v in verses)
+    patterns = json.loads(theme["require_patterns"] or "[]")
+
+    # The references of each chapter's counted verses (core and borderline,
+    # found in the atlas), for the verse pane
+    refs_of = defaultdict(list)
+    roles_of = defaultdict(list)
+    for v in verses:
+        if v["verse_id"] is not None and v["role"] != "excluded":
+            ref = f"{v['book']} {v['chapter']}:{v['verse']}"
+            refs_of[(v["book"], v["chapter"])].append(ref)
+            roles_of[(v["book"], v["chapter"])].append(v["role"])
+
+    label = theme["name"]
+    report = Report("theme_" + tid, f"Theme page [{label}] ({atlas.settings.get('translation', '')})")
+    report.notes.append(
+        f"{label}: {len(verses)} verses in the theme file {theme['file']} (from {theme['source_file'] or 'a verse list'}): "
+        f"core {counts['core']}, borderline {counts['borderline']}, excluded {counts['excluded']}.  "
+        f"Home range {theme['home_label']}; cushion {cushion:g}."
+        + (f"  Every verse holds: {' and '.join(patterns)}." if patterns else "")
+        + (f"  {theme['notes']}" if theme["notes"] else ""))
+    report.notes.append(
+        "Lift per chapter = (theme verses in the chapter + cushion) / (expected + cushion), where expected is "
+        "the theme's verses in the home range times the chapter's share of the home range's verses.  1.0 is "
+        "ordinary for the theme; a chapter with none comes out a little under 1.  Core counts core verses only; "
+        "'with borderline' adds the borderline ones.  Excluded verses are listed but never counted.")
+
+    # -- 1. the strip --------------------------------------------------------------
+    sec = report.section(
+        f"1. Strip [{label}]",
+        ["chapter", "section", "verses", "core", "with borderline", "expected", "lift core", "lift with borderline"],
+        note="One cell per chapter of the canon, in order, one line per book; the colour is the lift per chapter "
+             "(blue under ordinary, light grey ordinary, red over; full red at a lift of 4); a chapter with none of the theme is plain.  Section boundaries are marked by a short "
+             "line.  Chapters outside the home range are grey.  Point at a cell for its figures; click it for "
+             "its verses, double-click for the chapter page.  The table lists the chapters holding a theme verse.",
+        kind="strip")
+    sec.strip = []            # every chapter: the numbers the picture is drawn from
+    sec.strip_rows = {}       # strip position -> table row, for the chapters in the table
+    sec.cushion = cushion
+    for s in strip:
+        book, ch = s["book"], s["chapter"]
+        # The section, its start and the colours were worked out when the
+        # theme was loaded (atlas_themes.py); the page only carries them
+        sec.strip.append({"position": s["position"], "book": book, "chapter": ch,
+                          "verses": s["chapter_verses"], "in_home": bool(s["in_home"]),
+                          "core": s["core"], "all": s["all_verses"],
+                          "expected_core": s["expected_core"], "expected_all": s["expected_all"],
+                          "lift_core": s["lift_core"], "lift_all": s["lift_all"],
+                          "section": s["section"], "section_start": bool(s["section_start"]),
+                          "colour_core": s["colour_core"], "colour_all": s["colour_all"]})
+        if s["all_verses"]:
+            sec.strip_rows[s["position"]] = len(sec.rows)
+            sec.add([f"{book} {ch}", s["section"], s["chapter_verses"], s["core"], s["all_verses"],
+                     round(s["expected_all"], 2) if s["expected_all"] is not None else "",
+                     round(s["lift_core"], 2) if s["lift_core"] is not None else "",
+                     round(s["lift_all"], 2) if s["lift_all"] is not None else ""],
+                    refs=refs_of[(book, ch)], link={"book": book, "chapter": ch})
+    sec.footer.append(f"{len(sec.rows)} of {len(strip)} chapters hold a theme verse.")
+
+    # -- 2. by book ----------------------------------------------------------------
+    by_book = defaultdict(lambda: {"verses": 0, "core": 0, "all": 0, "e_core": 0.0, "e_all": 0.0,
+                                   "chapters": 0, "home": False})
+    for s in strip:
+        b = by_book[s["book"]]
+        b["verses"] += s["chapter_verses"]
+        b["core"] += s["core"]
+        b["all"] += s["all_verses"]
+        b["chapters"] += 1 if s["all_verses"] else 0
+        if s["in_home"]:
+            b["home"] = True
+            b["e_core"] += s["expected_core"]
+            b["e_all"] += s["expected_all"]
+    sec = report.section(
+        f"2. By book [{label}]",
+        ["book", "verses", "chapters with the theme", "core", "with borderline", "expected", "lift core",
+         "lift with borderline"],
+        note="Each book's chapters taken together: the counts summed, and the lift of the whole book by the same "
+             "formula.  Books holding no theme verse are left out.")
+    for book in atlas.books:
+        b = by_book.get(book)
+        if not b or not b["all"]:
+            continue
+        refs = [r for (bk, _c), rs in refs_of.items() if bk == book for r in rs]
+        refs.sort(key=lambda r: (int(r.rsplit(" ", 1)[1].split(":")[0]), int(r.split(":")[1])))
+        if b["home"]:
+            lifts = [round(range_lift(b["core"], b["e_core"], cushion), 2),
+                     round(range_lift(b["all"], b["e_all"], cushion), 2)]
+            expected = round(b["e_all"], 1)
+        else:
+            lifts, expected = ["", ""], ""
+        sec.add([book, b["verses"], b["chapters"], b["core"], b["all"], expected] + lifts,
+                refs=refs, link={"book": book})
+
+    # -- 3. by section -------------------------------------------------------------
+    sec = report.section(
+        f"3. By section [{label}]",
+        ["section", "chapters", "core", "with borderline", "expected", "lift core", "lift with borderline"],
+        note="The sections of each book holding the theme (atlas_sections.py, the book's main division), so "
+             "the strip can be read a section at a time.  A book without sections is in the table above only.")
+    strip_of = {(s["book"], s["chapter"]): s for s in strip}
+    for book in atlas.books:
+        if not by_book.get(book, {}).get("all"):
+            continue
+        n_ch = atlas.book_info[book]["chapters"] if hasattr(atlas, "book_info") else None
+        for sname, chapters, _rest in sections_of(book, n_chapters=n_ch):
+            cells = [strip_of[(book, c)] for c in chapters if (book, c) in strip_of]
+            core = sum(c["core"] for c in cells)
+            allv = sum(c["all_verses"] for c in cells)
+            if not allv:
+                continue
+            home = all(c["in_home"] for c in cells)
+            e_core = sum(c["expected_core"] or 0 for c in cells)
+            e_all = sum(c["expected_all"] or 0 for c in cells)
+            span = f"{chapters[0]}" if len(chapters) == 1 else f"{chapters[0]}-{chapters[-1]}"
+            if chapters != list(range(chapters[0], chapters[-1] + 1)):
+                span = ", ".join(str(c) for c in chapters)
+            refs = [r for c in chapters for r in refs_of.get((book, c), [])]
+            sec.add([f"{book}: {sname}", span, core, allv,
+                     round(e_all, 1) if home else "",
+                     round(range_lift(core, e_core, cushion), 2) if home else "",
+                     round(range_lift(allv, e_all, cushion), 2) if home else ""],
+                    refs=refs, link={"book": book, "chapter": chapters[0]})
+
+    # -- 4. the verses -------------------------------------------------------------
+    sec = report.section(
+        f"4. Verses [{label}]",
+        ["reference", "role", "reason", "as written", "text"],
+        note="Every verse of the theme file with its role.  'As written' is the reference as the verse list gave "
+             "it, when another numbering was turned into the atlas's.  The text is this build's.")
+    for v in verses:
+        ref = f"{v['book']} {v['chapter']}:{v['verse']}"
+        sec.add([ref, v["role"], v["reason"], v["as_written"], v["text"]],
+                refs=[ref] if v["verse_id"] is not None else [], link={"book": v["book"], "chapter": v["chapter"]})
+
+    # -- 5. not matched ------------------------------------------------------------
+    sec = report.section(f"5. Not matched [{label}]", ["reference", "problem"],
+                         note="References of the theme file the atlas could not place.  They are not counted "
+                              "in the strip; a renumber rule in the theme's overrides file mends one.")
+    for ref, why in problems:
+        sec.add([ref, why])
+    if not problems:
+        sec.footer.append("Every reference of the theme was found in the atlas.")
+
+    # -- 6. companion terms --------------------------------------------------------
+    sec = report.section(f"6. Companion terms [{label}]", ["Strong's", "root", "note"],
+                         note="Words that go with the theme, kept by Strong's number and root.  They are not "
+                              "searched yet; see IMPROVEMENTS.md.")
+    for t in terms:
+        sec.add([atlas.number(t["strongs"]) if t["strongs"] else "", t["root"], t["note"]],
+                link={"word": t["strongs"] or t["root"]})
+    if not terms:
+        # Worded without "None", which the tests take as a value left unfilled
+        sec.footer.append("No companion terms named yet (\"companion_terms\" in the theme file).")
     return report
